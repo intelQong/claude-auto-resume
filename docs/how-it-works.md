@@ -5,23 +5,25 @@
 ```
 Claude Code ──(JSON on stdin, every status line refresh)──▶ statusline.sh
                                                               │
-                         any window at 100%? ── no ──▶ print status line, exit
-                                 │ yes
-                                 ▼
-                  target = latest resets_at among full windows
-                  fire   = target + 60s
-                                 │
-             already scheduled for this pane at this time? ── yes ──▶ exit
-                                 │ no
-                                 ▼
-          kill stale job (if any) → spawn detached waiter → write marker
-                                                              │
-                         waiter: poll wall clock every 1s until fire
-                                 │
-               pane still running `claude`? ── no ──▶ do nothing
-                                 │ yes
-                                 ▼
-                  tmux send-keys "resume" ⏎  → remove marker
+      in tmux, and transcript's last message is a rate_limit error?
+                     │ no ──▶ cancel pending job for this pane (if any), print status line
+                     │ yes
+                     ▼
+      target = latest resets_at among full windows (fallback: next upcoming reset)
+      fire   = target + 60s
+                     │
+      already scheduled for this pane at this time? ── yes ──▶ print status line
+                     │ no
+                     ▼
+      kill stale job (if any) → spawn detached waiter → write marker
+                     │
+      waiter: poll wall clock every 1s until fire
+                     │
+      same program still in the pane AND transcript still ends in the limit error?
+                     │ no ──▶ do nothing
+                     │ yes
+                     ▼
+      tmux -S <socket> send-keys "resume" ⏎  → remove marker
 ```
 
 ## 1. Where the reset time comes from
@@ -39,7 +41,25 @@ Claude Code runs the configured [status line](https://docs.claude.com/en/docs/cl
 
 No API requests are made and no credentials are read. The script only uses data that Claude Code already gives to every status line.
 
-## 2. Choosing the target time
+## 2. Only when Claude was actually stopped
+
+A window at 100% doesn't by itself mean the session is stuck. You might be on extra usage, or the window might fill up just as a turn ends. The authoritative signal is the session transcript. Its path arrives in the same payload as `transcript_path`, and when Claude Code stops on a usage limit it appends:
+
+```json
+{"type":"assistant","error":"rate_limit","isApiErrorMessage":true,
+ "message":{"content":[{"type":"text","text":"You've hit your 5-hour limit · resets 8:40pm"}]}}
+```
+
+The script reads the last 200 lines, keeps only `user`/`assistant` entries (skipping system, snapshot, and other bookkeeping entries), and checks whether the **last** one has `error == "rate_limit"`. Unparseable lines are skipped, so a line still being written can't cause a false result.
+
+| Last user/assistant entry | Meaning | Action |
+|---|---|---|
+| `rate_limit` error | stopped by the limit, nobody has continued | schedule |
+| anything else | working, or already continued | don't schedule; cancel any pending job |
+
+The same check runs again at fire time, so a resume is never typed into a session that has moved on, even if no status line refresh happened in between.
+
+## 3. Choosing the target time
 
 Both windows are checked:
 
@@ -51,38 +71,48 @@ Both windows are checked:
 
 If both windows are full, the 5-hour reset alone doesn't unblock the session, so the script waits for whichever reset comes last.
 
+If Claude was stopped but neither window reports ≥100% (rounded or missing percentages), the target falls back to the **next upcoming** `resets_at`. If that wasn't the window that blocked it, the resume is rejected with a new `rate_limit` entry, and the next refresh schedules against the later reset.
+
 The extra 60 seconds covers clock skew between the VM and Anthropic's servers, and gives the limit time to clear on the server side.
 
-## 3. Delivering the keystrokes
+## 4. Delivering the keystrokes
 
-The status line command is a child process of Claude Code, so it inherits `$TMUX_PANE`, the ID of the pane that session is running in. The script uses that ID to send keys back to the right pane, even when several Claude sessions are open in different tabs.
+The status line command is a child process of Claude Code, so it inherits two variables:
+
+- `$TMUX_PANE`: the pane this session runs in (`%12`)
+- `$TMUX`: `<socket>,<server-pid>,<session>`, where the socket identifies which tmux server
+
+Every tmux call uses `tmux -S <socket>`. This sends keys to the right pane even with several tmux sessions, several windows, or several servers (`tmux -L work`, `tmux -L personal`). Pane IDs are only unique within one server, which is why state is keyed by server and pane.
 
 At fire time:
 
 ```bash
-tmux send-keys -t "$pane" -l resume   # literal text
-sleep 0.3                              # let the TUI register the input
-tmux send-keys -t "$pane" Enter
+tmux -S "$sock" send-keys -t "$pane" -l resume   # literal text
+sleep 0.3                                         # let the TUI register the input
+tmux -S "$sock" send-keys -t "$pane" Enter
 ```
 
 The text and Enter are sent separately, with a short pause between them. If they arrive in the same burst, the TUI can treat them as a paste and leave the Enter unsubmitted.
 
-## 4. The waiter process
+## 5. The waiter process
 
 - **Detached:** it's started with `setsid` and its stdio is redirected, so it survives after the status line command exits and doesn't hold Claude Code's pipe open.
 - **Wall-clock polling:** it checks `date +%s` every second instead of running `sleep <duration>` once. A single long sleep runs late if the VM is suspended or the clock is adjusted (NTP). Polling keeps the fire time within about 1 second of the target.
-- **Safety check:** before typing, it confirms that the pane's foreground command is still `claude`. If the session was closed and the pane now runs a shell or an editor, nothing is typed.
+- **Safety checks at fire time:**
+  1. The pane's foreground command must match the one recorded at scheduling time (Claude's process name, whatever it's called on this install). If the session was closed and the pane now runs a shell or an editor, nothing is typed.
+  2. The transcript must still end in the `rate_limit` error (section 2).
 
-## 5. De-duplication
+## 6. De-duplication and cancellation
 
 The status line refreshes often, so the script must not start a new waiter on every refresh. Each pane has a marker file:
 
 ```
-"${XDG_RUNTIME_DIR:-$HOME/.cache}"/claude-auto-resume/pane-<pane-number>    →    "<fire-epoch> <waiter-pid>"
+"${XDG_RUNTIME_DIR:-$HOME/.cache}"/claude-auto-resume/pane-<server>-<pane-number>    →    "<fire-epoch> <waiter-pid>"
 ```
 
 - If the marker shows the same fire time, the script does nothing.
 - If it shows a different fire time (for example, the weekly window also filled up), the old waiter is killed and replaced.
+- If a refresh finds the session no longer stopped (section 2), the waiter is killed and the marker is removed.
 - The waiter deletes the marker after it fires. The status line uses the marker to show `auto-resume HH:MM`.
 
 ## Edge cases and limits
@@ -90,6 +120,9 @@ The status line refreshes often, so the script must not start a new waiter on ev
 | Situation | Behavior |
 |---|---|
 | Claude Code not inside tmux | Status line works; no resume is scheduled |
+| Window at 100% but Claude still working (extra usage) | Not stopped, so nothing is scheduled |
+| You continue manually before the reset | Next refresh cancels the job; the fire-time check also skips it |
+| Several tmux sessions / windows / servers | Each pane is handled independently via its own socket + pane ID |
 | Session closed before reset | Pane check fails, nothing is typed |
 | VM rebooted before reset | The waiter is gone, so no resume happens. Send any message after the reset to continue. |
 | VM suspended across the reset | Fires within about 1s of waking |
@@ -103,4 +136,4 @@ The status line refreshes often, so the script must not start a new waiter on ev
 |---|---|
 | `statusline.sh` | Status line renderer, scheduler, and waiter |
 | `install.sh` | Symlinks the script and registers it in `~/.claude/settings.json` |
-| `test.sh` | End-to-end test using a fake `claude` process in tmux |
+| `test.sh` | End-to-end tests on throwaway tmux servers: blocked, not blocked, continued (with and without refresh), percentage fallback, second server |
