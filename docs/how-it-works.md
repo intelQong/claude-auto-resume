@@ -78,7 +78,7 @@ The text and Enter are sent separately, with a short pause between them. If they
 The status line refreshes often, so the script must not start a new waiter on every refresh. Each pane has a marker file:
 
 ```
-/tmp/claude-resume-<pane-number>    →    "<fire-epoch> <waiter-pid>"
+"${XDG_RUNTIME_DIR:-$HOME/.cache}"/claude-auto-resume/pane-<pane-number>    →    "<fire-epoch> <waiter-pid>"
 ```
 
 - If the marker shows the same fire time, the script does nothing.
@@ -91,7 +91,7 @@ The status line refreshes often, so the script must not start a new waiter on ev
 |---|---|
 | Claude Code not inside tmux | Status line works; no resume is scheduled |
 | Session closed before reset | Pane check fails, nothing is typed |
-| VM rebooted before reset | `/tmp` and the waiter are gone, so no resume happens. Send any message after the reset to continue. |
+| VM rebooted before reset | The waiter is gone, so no resume happens. Send any message after the reset to continue. |
 | VM suspended across the reset | Fires within about 1s of waking |
 | Older Claude Code without `rate_limits` | Values read as 0, so nothing is ever scheduled |
 | API-key (non-subscription) usage | Claude Code reports no subscription windows, so nothing is scheduled |

@@ -57,7 +57,7 @@ There's nothing to run. Use Claude Code in tmux as usual. When a limit is reache
 To cancel a pending resume, run:
 
 ```bash
-kill "$(cut -d' ' -f2 /tmp/claude-resume-<pane-number>)"; rm /tmp/claude-resume-<pane-number>
+kill "$(cut -d' ' -f2 "${XDG_RUNTIME_DIR:-$HOME/.cache}"/claude-auto-resume/pane-<pane-number>)"; rm "${XDG_RUNTIME_DIR:-$HOME/.cache}"/claude-auto-resume/pane-<pane-number>
 ```
 
 The pane number is `$TMUX_PANE` without the `%`.
@@ -77,6 +77,6 @@ See [docs/how-it-works.md](docs/how-it-works.md) for the design, data flow, edge
 ## Uninstall
 
 ```bash
-jq 'del(.statusLine)' ~/.claude/settings.json > /tmp/s && mv /tmp/s ~/.claude/settings.json
+jq 'del(.statusLine)' ~/.claude/settings.json > ~/.claude/settings.json.tmp && mv ~/.claude/settings.json.tmp ~/.claude/settings.json
 rm ~/.claude/bin/statusline.sh
 ```

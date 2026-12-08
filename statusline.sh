@@ -2,6 +2,9 @@
 # Status line + auto-resume. Claude Code passes exact reset epochs in rate_limits.*.resets_at.
 # When a window hits 100%, schedule `resume` + Enter into this tmux pane 60s after the reset.
 in=$(cat)
+# private per-user state dir (not world-writable /tmp): nobody else can plant markers or PIDs
+state="${XDG_RUNTIME_DIR:-$HOME/.cache}/claude-auto-resume"
+mkdir -p -m 700 "$state"
 read -r p5 r5 p7 r7 < <(jq -r '[.rate_limits.five_hour.used_percentage // 0, .rate_limits.five_hour.resets_at // 0,
   .rate_limits.seven_day.used_percentage // 0, .rate_limits.seven_day.resets_at // 0] | @tsv' <<<"$in")
 
@@ -12,9 +15,10 @@ target=0
 
 if (( target > 0 )) && [[ -n $TMUX_PANE ]]; then
   fire=$((target + 60))
-  mark="/tmp/claude-resume-${TMUX_PANE#%}"
+  mark="$state/pane-${TMUX_PANE#%}"
   if [[ "$(cut -d' ' -f1 "$mark" 2>/dev/null)" != "$fire" ]]; then
-    [[ -f $mark ]] && kill "$(cut -d' ' -f2 "$mark")" 2>/dev/null
+    old=$(cut -d' ' -f2 "$mark" 2>/dev/null)
+    [[ $old =~ ^[0-9]+$ ]] && kill "$old" 2>/dev/null
     pane=$TMUX_PANE
     setsid bash -c '
       # poll the wall clock instead of one long sleep: stays exact across VM suspend/clock drift
@@ -29,5 +33,6 @@ fi
 
 fmt() { date -d "@$1" +%H:%M; }
 line="5h ${p5}% ↻$(fmt "$r5") · 7d ${p7}%"
-[[ -f /tmp/claude-resume-${TMUX_PANE#%} ]] && line+=" · auto-resume $(fmt "$(cut -d' ' -f1 /tmp/claude-resume-${TMUX_PANE#%})")"
+m="$state/pane-${TMUX_PANE#%}"
+[[ -n $TMUX_PANE && -f $m ]] && line+=" · auto-resume $(fmt "$(cut -d' ' -f1 "$m")")"
 echo "$line"
