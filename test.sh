@@ -60,8 +60,16 @@ read -r s6 p6 < <(new_pane car-b other-server); printf '%s\n' "$LIMIT" > "$dir/t
 status "$s6" "$p6" "$dir/t6" >/dev/null
 check "second server: separate state key" '[[ -e $(mark "$s6" "$p6") && $(mark "$s6" "$p6") != $(mark "$s1" "$p1") ]]'
 
+# 7. regression (Dec 9, 04:00): the refresh at the 5h reset reports 0% with a past resets_at.
+#    The job must stay locked to the original reset, not jump to the weekly reset.
+read -r s7 p7 < <(new_pane car-a reset-refresh); printf '%s\n' "$LIMIT" > "$dir/t7"
+status "$s7" "$p7" "$dir/t7" >/dev/null; fire7=$(cut -d' ' -f1 "$(mark "$s7" "$p7")")
+status "$s7" "$p7" "$dir/t7" 0 >/dev/null
+check "reset refresh: fire time unchanged" '[[ $(cut -d" " -f1 "$(mark "$s7" "$p7")") == "$fire7" && $fire7 == $((now-52+60)) ]]'
+
 sleep 12
 check "blocked: resume typed at reset+60s" 'typed "$s1" "$p1"'
+check "reset refresh: resume typed at reset+60s" 'typed "$s7" "$p7"'
 check "not blocked: nothing typed" '! typed "$s2" "$p2"'
 check "continued + refresh: nothing typed" '! typed "$s3" "$p3"'
 check "continued, no refresh: nothing typed" '! typed "$s4" "$p4"'

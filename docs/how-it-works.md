@@ -9,17 +9,17 @@ Claude Code ──(JSON on stdin, every status line refresh)──▶ statusline
                      │ no ──▶ cancel pending job for this pane (if any), print status line
                      │ yes
                      ▼
+      live job already scheduled for this same error (uuid)? ── yes ──▶ print status line
+                     │ no
+                     ▼
       target = latest resets_at among full windows (fallback: next upcoming reset)
       fire   = target + 60s
                      │
-      already scheduled for this pane at this time? ── yes ──▶ print status line
-                     │ no
-                     ▼
       kill stale job (if any) → spawn detached waiter → write marker
                      │
       waiter: poll wall clock every 1s until fire
                      │
-      same program still in the pane AND transcript still ends in the limit error?
+      same program still in the pane AND transcript still ends in the SAME limit error?
                      │ no ──▶ do nothing
                      │ yes
                      ▼
@@ -73,6 +73,14 @@ If both windows are full, the 5-hour reset alone doesn't unblock the session, so
 
 If Claude was stopped but neither window reports ≥100% (rounded or missing percentages), the target falls back to the **next upcoming** `resets_at`. If that wasn't the window that blocked it, the resume is rejected with a new `rate_limit` entry, and the next refresh schedules against the later reset.
 
+### The fire time is locked per limit error
+
+The target is computed **once**, when a new limit error first appears, from the payload at that moment. While the transcript still ends in that error (same `uuid`) and its waiter is alive, refreshes never recompute it.
+
+This is deliberate. At the reset itself, Claude Code refreshes the status line with the old window at 0% and a `resets_at` in the past. Recomputing at that moment makes the 5-hour window look non-binding, so the fallback jumps to the next upcoming reset, the weekly one, hours later. That happened on Dec 9: a session blocked at 00:45 until 4am was rescheduled at 04:00:01 to 08:01. `test.sh` case 7 covers this.
+
+A new limit error (for example, the resume itself is rejected because the weekly window is also full) has a new `uuid`, so it's scheduled fresh.
+
 The extra 60 seconds covers clock skew between the VM and Anthropic's servers, and gives the limit time to clear on the server side.
 
 ## 4. Delivering the keystrokes
@@ -100,18 +108,18 @@ The text and Enter are sent separately, with a short pause between them. If they
 - **Wall-clock polling:** it checks `date +%s` every second instead of running `sleep <duration>` once. A single long sleep runs late if the VM is suspended or the clock is adjusted (NTP). Polling keeps the fire time within about 1 second of the target.
 - **Safety checks at fire time:**
   1. The pane's foreground command must match the one recorded at scheduling time (Claude's process name, whatever it's called on this install). If the session was closed and the pane now runs a shell or an editor, nothing is typed.
-  2. The transcript must still end in the `rate_limit` error (section 2).
+  2. The transcript must still end in the **same** `rate_limit` error (same `uuid`) it was scheduled for (section 2).
 
 ## 6. De-duplication and cancellation
 
 The status line refreshes often, so the script must not start a new waiter on every refresh. Each pane has a marker file:
 
 ```
-"${XDG_RUNTIME_DIR:-$HOME/.cache}"/claude-auto-resume/pane-<server>-<pane-number>    →    "<fire-epoch> <waiter-pid>"
+"${XDG_RUNTIME_DIR:-$HOME/.cache}"/claude-auto-resume/pane-<server>-<pane-number>    →    "<fire-epoch> <waiter-pid> <error-uuid>"
 ```
 
-- If the marker shows the same fire time, the script does nothing.
-- If it shows a different fire time (for example, the weekly window also filled up), the old waiter is killed and replaced.
+- If the marker's error uuid matches the transcript's current limit error and its waiter is alive, the script does nothing. The fire time is locked.
+- If the transcript ends in a different limit error, or the waiter died, a new waiter replaces the old one.
 - If a refresh finds the session no longer stopped (section 2), the waiter is killed and the marker is removed.
 - The waiter deletes the marker after it fires. The status line uses the marker to show `auto-resume HH:MM`.
 
@@ -136,4 +144,4 @@ The status line refreshes often, so the script must not start a new waiter on ev
 |---|---|
 | `statusline.sh` | Status line renderer, scheduler, and waiter |
 | `install.sh` | Symlinks the script and registers it in `~/.claude/settings.json` |
-| `test.sh` | End-to-end tests on throwaway tmux servers: blocked, not blocked, continued (with and without refresh), percentage fallback, second server |
+| `test.sh` | End-to-end tests on throwaway tmux servers: blocked, not blocked, continued (with and without refresh), percentage fallback, refresh at the reset (Dec 9 regression), second server |

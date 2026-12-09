@@ -10,13 +10,14 @@ IFS=$'\t' read -r p5 r5 p7 r7 transcript < <(jq -r '[.rate_limits.five_hour.used
   .rate_limits.five_hour.resets_at // 0, .rate_limits.seven_day.used_percentage // 0,
   .rate_limits.seven_day.resets_at // 0, .transcript_path // ""] | @tsv' <<<"$in")
 
-# Exit 0 if the transcript's last user/assistant message is a usage-limit error, i.e. Claude
-# stopped on the limit and nobody has continued since. Tolerates a half-written last line.
-limit_blocked() {
+# If the transcript's last user/assistant message is a usage-limit error (Claude stopped on the
+# limit and nobody has continued since), print that error's id. Tolerates a half-written line.
+limit_error() {
   [[ -f $1 ]] && tail -n 200 "$1" | jq -Rrs '[split("\n")[] | fromjson? |
-    select(.type == "user" or .type == "assistant")] | last | .error // ""' | grep -qx rate_limit
+    select(.type == "user" or .type == "assistant")] | last |
+    select(.error == "rate_limit") | .uuid // .timestamp // "limit"' | grep .
 }
-export -f limit_blocked
+export -f limit_error
 
 # Each tmux server has its own pane numbering, so key state by server socket + pane.
 sock=${TMUX%%,*}
@@ -25,8 +26,17 @@ key=
 mark="$state/$key"
 tm() { tmux ${sock:+-S "$sock"} "$@"; }
 
+err=
+[[ -n $key ]] && err=$(limit_error "$transcript")
+read -r _ mpid merr 2>/dev/null < "$mark"
+
 target=0
-if [[ -n $key ]] && limit_blocked "$transcript"; then
+# The fire time is decided ONCE per limit error, from the payload at the time Claude stopped.
+# Later refreshes must not move it: at the reset itself Claude Code reports the old window as
+# 0% with a past resets_at, which would otherwise look like "wait for the next reset".
+locked=
+[[ -n $err && $merr == "$err" && $mpid =~ ^[0-9]+$ && -d /proc/$mpid ]] && locked=1
+if [[ -n $err && -z $locked ]]; then
   # Wait for the LATEST reset among full windows (a 5h reset doesn't help if the week is full).
   (( ${p5%.*} >= 100 && r5 > target )) && target=$r5
   (( ${p7%.*} >= 100 && r7 > target )) && target=$r7
@@ -40,26 +50,23 @@ fi
 
 if (( target > 0 )); then
   fire=$((target + 60))
-  if [[ "$(cut -d' ' -f1 "$mark" 2>/dev/null)" != "$fire" ]]; then
-    old=$(cut -d' ' -f2 "$mark" 2>/dev/null)
-    [[ $old =~ ^[0-9]+$ ]] && kill "$old" 2>/dev/null
-    cmd=$(tm display -p -t "$TMUX_PANE" '#{pane_current_command}')  # Claude's process name here
-    FIRE=$fire PANE=$TMUX_PANE SOCK=$sock CMD=$cmd T=$transcript MARK=$mark setsid bash -c '
-      tm() { tmux ${SOCK:+-S "$SOCK"} "$@"; }
-      # poll the wall clock instead of one long sleep: stays exact across VM suspend/clock drift
-      while (( $(date +%s) < FIRE )); do sleep 1; done
-      # re-check at fire time: same program still in the pane, and still stopped on the limit
-      [[ $(tm display -p -t "$PANE" "#{pane_current_command}" 2>/dev/null) == "$CMD" ]] &&
-        limit_blocked "$T" &&
-        tm send-keys -t "$PANE" -l resume && sleep 0.3 && tm send-keys -t "$PANE" Enter
-      rm -f "$MARK"
-    ' >/dev/null 2>&1 </dev/null &
-    echo "$fire $!" > "$mark"
-  fi
-elif [[ -f $mark ]]; then
+  [[ $mpid =~ ^[0-9]+$ ]] && kill "$mpid" 2>/dev/null   # job for an older limit error
+  cmd=$(tm display -p -t "$TMUX_PANE" '#{pane_current_command}')  # Claude's process name here
+  FIRE=$fire PANE=$TMUX_PANE SOCK=$sock CMD=$cmd T=$transcript ERR=$err MARK=$mark setsid bash -c '
+    tm() { tmux ${SOCK:+-S "$SOCK"} "$@"; }
+    # poll the wall clock instead of one long sleep: stays exact across VM suspend/clock drift
+    while (( $(date +%s) < FIRE )); do sleep 1; done
+    # re-check at fire time: same program still in the pane, still stopped on the SAME limit error
+    [[ $(tm display -p -t "$PANE" "#{pane_current_command}" 2>/dev/null) == "$CMD" ]] &&
+      [[ $(limit_error "$T") == "$ERR" ]] &&
+      tm send-keys -t "$PANE" -l resume && sleep 0.3 && tm send-keys -t "$PANE" Enter
+    rm -f "$MARK"
+  ' >/dev/null 2>&1 </dev/null &
+  echo "$fire $! $err" > "$mark"
+fi
+if [[ -z $err && -f $mark ]]; then
   # Not blocked any more (e.g. you continued manually): cancel the pending resume.
-  old=$(cut -d' ' -f2 "$mark")
-  [[ $old =~ ^[0-9]+$ ]] && kill "$old" 2>/dev/null
+  [[ $mpid =~ ^[0-9]+$ ]] && kill "$mpid" 2>/dev/null
   rm -f "$mark"
 fi
 
