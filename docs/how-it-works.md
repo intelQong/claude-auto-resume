@@ -12,18 +12,21 @@ Claude Code ──(JSON on stdin, every status line refresh)──▶ statusline
       live job already scheduled for this same error (uuid)? ── yes ──▶ print status line
                      │ no
                      ▼
-      target = latest resets_at among full windows (fallback: next upcoming reset)
-      fire   = target + 60s
+      target = latest resets_at among full windows
+            else the message's "resets 4am (TZ)", snapped to resets_at
+            else the next upcoming resets_at
+      fire   = target + 60s   (≥10 min out if a resume here was just rejected)
                      │
       kill stale job (if any) → spawn detached waiter → write marker
                      │
       waiter: poll wall clock every 1s until fire
                      │
-      same program still in the pane AND transcript still ends in the SAME limit error?
+      still the job named in the marker AND same Claude process in the foreground
+      AND transcript still ends in the SAME limit error?
                      │ no ──▶ do nothing
                      │ yes
                      ▼
-      tmux -S <socket> send-keys "resume" ⏎  → remove marker
+      tmux -S <socket> send-keys "resume" ⏎  → touch .fired, remove marker
 ```
 
 ## 1. Where the reset time comes from
@@ -37,7 +40,7 @@ Claude Code runs the configured [status line](https://docs.claude.com/en/docs/cl
 }
 ```
 
-`resets_at` is a Unix epoch in seconds. Claude Code takes it from the API's rate-limit response headers. This makes it the authoritative reset time, so there's no need to scrape the "limit reached, resets at 5pm" message, which is rounded and depends on locale.
+`resets_at` is a Unix epoch in seconds. Claude Code takes it from the API's rate-limit response headers, which makes it the authoritative reset time. The limit message's own text is only a fallback (section 3).
 
 No API requests are made and no credentials are read. The script only uses data that Claude Code already gives to every status line.
 
@@ -71,7 +74,17 @@ Both windows are checked:
 
 If both windows are full, the 5-hour reset alone doesn't unblock the session, so the script waits for whichever reset comes last.
 
-If Claude was stopped but neither window reports ≥100% (rounded or missing percentages), the target falls back to the **next upcoming** `resets_at`. If that wasn't the window that blocked it, the resume is rejected with a new `rate_limit` entry, and the next refresh schedules against the later reset.
+If Claude was stopped but neither window reports ≥100% (rounded or missing percentages, or the error is first seen after the reset), the script uses the limit message itself:
+
+```
+You've hit your 5-hour limit · resets 4am (Asia/Dhaka) · out of usage credits
+```
+
+The clock time is resolved in the named timezone as the first such time **after the error's `timestamp`**, so `4am` written at 00:45 means the same day and `1:40am` written at 23:00 means the next day. The message is only minute-precise, so if a `resets_at` lies within 60 seconds of it, that exact value is used instead. On the real Dec 9 message this gives `1796767200`, exactly the API's `resets_at`.
+
+Only if the message has no parseable time does the target fall back to the **next upcoming** `resets_at`. If that wasn't the window that blocked it, the resume is rejected with a new `rate_limit` entry, and the next refresh schedules against the later reset.
+
+A target already in the past (the error was first seen after its reset) fires immediately. If a resume was typed into this pane less than 10 minutes ago and Claude rejected it again, the next fire is pushed to at least 10 minutes out, so a wrong target can't cause a `resume` every minute.
 
 ### The fire time is locked per limit error
 
@@ -105,10 +118,11 @@ The text and Enter are sent separately, with a short pause between them. If they
 ## 5. The waiter process
 
 - **Detached:** it's started with `setsid` and its stdio is redirected, so it survives after the status line command exits and doesn't hold Claude Code's pipe open.
-- **Wall-clock polling:** it checks `date +%s` every second instead of running `sleep <duration>` once. A single long sleep runs late if the VM is suspended or the clock is adjusted (NTP). Polling keeps the fire time within about 1 second of the target.
-- **Safety checks at fire time:**
-  1. The pane's foreground command must match the one recorded at scheduling time (Claude's process name, whatever it's called on this install). If the session was closed and the pane now runs a shell or an editor, nothing is typed.
-  2. The transcript must still end in the **same** `rate_limit` error (same `uuid`) it was scheduled for (section 2).
+- **Wall-clock polling:** it checks `$EPOCHSECONDS` (bash 5, no subprocess) every second instead of running `sleep <duration>` once. A single long sleep runs late if the VM is suspended or the clock is adjusted (NTP). Polling keeps the fire time within about 1 second of the target.
+- **Safety checks at fire time.** All three must pass, or nothing is typed:
+  1. **Still the scheduled job.** The PID in the marker must be this waiter's own. Two status line refreshes racing at the moment Claude stops can each start a waiter; only the one recorded last types, and the others exit.
+  2. **Same Claude process.** The foreground process group of the pane's terminal (`ps -o tpgid=` of `#{pane_pid}`) must equal the one recorded at scheduling time. If you quit Claude and started a new one in the same pane, or the pane now runs a shell or editor, it's a different group.
+  3. **Still stopped.** The transcript must still end in the **same** `rate_limit` error (same `uuid`) it was scheduled for (section 2).
 
 ## 6. De-duplication and cancellation
 
@@ -120,6 +134,8 @@ The status line refreshes often, so the script must not start a new waiter on ev
 
 - If the marker's error uuid matches the transcript's current limit error and its waiter is alive, the script does nothing. The fire time is locked.
 - If the transcript ends in a different limit error, or the waiter died, a new waiter replaces the old one.
+- Before any `kill`, the PID is confirmed as this pane's waiter by reading `MARK=…` from `/proc/<pid>/environ`. A stale marker whose PID was reused by another process can't make the script kill that process.
+- A waiter only removes the marker if the marker still names it, so an orphaned duplicate can't delete a newer job's marker.
 - If a refresh finds the session no longer stopped (section 2), the waiter is killed and the marker is removed.
 - The waiter deletes the marker after it fires. The status line uses the marker to show `auto-resume HH:MM`.
 
@@ -131,7 +147,12 @@ The status line refreshes often, so the script must not start a new waiter on ev
 | Window at 100% but Claude still working (extra usage) | Not stopped, so nothing is scheduled |
 | You continue manually before the reset | Next refresh cancels the job; the fire-time check also skips it |
 | Several tmux sessions / windows / servers | Each pane is handled independently via its own socket + pane ID |
-| Session closed before reset | Pane check fails, nothing is typed |
+| Session closed before reset | Process-group check fails, nothing is typed |
+| Claude quit and restarted in the same pane | Different process group, nothing is typed |
+| Error first seen after the reset | Target from the message text, which is in the past, so it fires right away |
+| Resume rejected again right after the reset | New error, rescheduled at least 10 minutes out |
+| Unsent draft in Claude's input box | `resume` is appended and sent with it (not detected) |
+| `/rate-limit-options` auto-continue also on | Built-in continues at the reset; the fire-time check sees the transcript moved on and types nothing |
 | VM rebooted before reset | The waiter is gone, so no resume happens. Send any message after the reset to continue. |
 | VM suspended across the reset | Fires within about 1s of waking |
 | Older Claude Code without `rate_limits` | Values read as 0, so nothing is ever scheduled |
@@ -144,4 +165,4 @@ The status line refreshes often, so the script must not start a new waiter on ev
 |---|---|
 | `statusline.sh` | Status line renderer, scheduler, and waiter |
 | `install.sh` | Symlinks the script and registers it in `~/.claude/settings.json` |
-| `test.sh` | End-to-end tests on throwaway tmux servers: blocked, not blocked, continued (with and without refresh), percentage fallback, refresh at the reset (Dec 9 regression), second server |
+| `test.sh` | Message-time parser checks on real messages, plus end-to-end tests on throwaway tmux servers: blocked, not blocked, continued (with and without refresh), fallbacks, refresh at the reset and error seen after the reset (both Dec 9 regressions), restarted Claude, racing refreshes, backoff, PID reuse, second server |
