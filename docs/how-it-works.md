@@ -21,6 +21,9 @@ Claude Code ──(JSON on stdin, every status line refresh)──▶ statusline
                      │
       waiter: poll wall clock every 1s until fire
                      │
+      built-in auto-continue banner on screen? ── yes ──▶ wait up to 5 min while the
+                     │                                    transcript still ends in the error
+                     ▼
       still the job named in the marker AND same Claude process in the foreground
       AND transcript still ends in the SAME limit error?
                      │ no ──▶ do nothing
@@ -124,17 +127,27 @@ The text and Enter are sent separately, with a short pause between them. If they
   2. **Same Claude process.** The foreground process group of the pane's terminal (`ps -o tpgid=` of `#{pane_pid}`) must equal the one recorded at scheduling time. If you quit Claude and started a new one in the same pane, or the pane now runs a shell or editor, it's a different group.
   3. **Still stopped.** The transcript must still end in the **same** `rate_limit` error (same `uuid`) it was scheduled for (section 2).
 
-## 6. De-duplication and cancellation
+## 6. Built-in auto-continue first, script as backup
+
+Claude Code ships its own "continue automatically at the usage-limit reset". It can be turned on with the `/config` entry "Continue automatically at usage limit" (settings key `autoContinueAtUsageLimit`, which `install.sh` sets to `true`) or per session via `/rate-limit-options` → "Wait here, then continue automatically…". In 2.1.339 the feature is gated per account. When it isn't enabled, neither entry appears and the setting does nothing.
+
+To keep the two from both continuing a session:
+
+- **Built-in continues first.** The transcript moves past the limit error, and the waiter's fire-time check (section 5) sees that and types nothing.
+- **Built-in is armed but slower than reset + 60s.** At fire time the waiter looks for the built-in's banner on the pane (`tmux capture-pane`; strings `set to continue automatically`, `Continuing automatically`, `Continuing shortly`, taken from the 2.1.339 binary). While the banner is visible and the transcript still ends in the same error, it waits, up to `CAR_GRACE` seconds (default 300). It types only if the session is still stopped after that.
+- **Built-in not available or not armed.** No banner, so the waiter types at reset + 60s, as before.
+
+## 7. De-duplication and cancellation
 
 The status line refreshes often, so the script must not start a new waiter on every refresh. Each pane has a marker file:
 
 ```
-"${XDG_RUNTIME_DIR:-$HOME/.cache}"/claude-auto-resume/pane-<server>-<pane-number>    →    "<fire-epoch> <waiter-pid> <error-uuid>"
+"${XDG_RUNTIME_DIR:-$HOME/.cache}"/claude-auto-resume/pane-<server>-<pane-number>    →    "<fire-epoch> <waiter-pid> <error-uuid> <waiter-start-time>"
 ```
 
 - If the marker's error uuid matches the transcript's current limit error and its waiter is alive, the script does nothing. The fire time is locked.
 - If the transcript ends in a different limit error, or the waiter died, a new waiter replaces the old one.
-- Before any `kill`, the PID is confirmed as this pane's waiter by reading `MARK=…` from `/proc/<pid>/environ`. A stale marker whose PID was reused by another process can't make the script kill that process.
+- Before any `kill`, the PID is confirmed as this pane's waiter by comparing its start time (`/proc/<pid>/stat`, field 22, fixed at fork) with the one in the marker. A stale marker whose PID was reused by another process can't make the script kill that process. This check is also immediate: checking the waiter's environment instead failed when a refresh arrived before the waiter had started its own shell.
 - A waiter only removes the marker if the marker still names it, so an orphaned duplicate can't delete a newer job's marker.
 - If a refresh finds the session no longer stopped (section 2), the waiter is killed and the marker is removed.
 - The waiter deletes the marker after it fires. The status line uses the marker to show `auto-resume HH:MM`.
@@ -152,7 +165,9 @@ The status line refreshes often, so the script must not start a new waiter on ev
 | Error first seen after the reset | Target from the message text, which is in the past, so it fires right away |
 | Resume rejected again right after the reset | New error, rescheduled at least 10 minutes out |
 | Unsent draft in Claude's input box | `resume` is appended and sent with it (not detected) |
-| `/rate-limit-options` auto-continue also on | Built-in continues at the reset; the fire-time check sees the transcript moved on and types nothing |
+| Built-in auto-continue armed and fires | Transcript moves on; the script types nothing |
+| Built-in armed but never fires | Banner seen; the script waits 5 min, then types `resume` |
+| Built-in not available on the account | No banner; the script types at reset + 60s |
 | VM rebooted before reset | The waiter is gone, so no resume happens. Send any message after the reset to continue. |
 | VM suspended across the reset | Fires within about 1s of waking |
 | Older Claude Code without `rate_limits` | Values read as 0, so nothing is ever scheduled |
@@ -165,4 +180,4 @@ The status line refreshes often, so the script must not start a new waiter on ev
 |---|---|
 | `statusline.sh` | Status line renderer, scheduler, and waiter |
 | `install.sh` | Symlinks the script and registers it in `~/.claude/settings.json` |
-| `test.sh` | Message-time parser checks on real messages, plus end-to-end tests on throwaway tmux servers: blocked, not blocked, continued (with and without refresh), fallbacks, refresh at the reset and error seen after the reset (both Dec 9 regressions), restarted Claude, racing refreshes, backoff, PID reuse, second server |
+| `test.sh` | Message-time parser checks on real messages, plus end-to-end tests on throwaway tmux servers: blocked, not blocked, continued (with and without refresh), fallbacks, refresh at the reset and error seen after the reset (both Dec 9 regressions), restarted Claude, racing refreshes, backoff, PID reuse, second server, built-in armed (continues / never continues) |

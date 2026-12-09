@@ -16,5 +16,8 @@ if [[ -n $existing && $existing != "~/.claude/bin/statusline.sh" ]]; then
   echo "note: replacing existing status line command: $existing"
 fi
 cp "$settings" "$settings.bak"
-jq '.statusLine={"type":"command","command":"~/.claude/bin/statusline.sh"}' "$settings.bak" > "$settings"
+# Default: Claude Code's built-in auto-continue at the usage-limit reset (the key behind /config's
+# "Continue automatically at usage limit"). statusline.sh is the backup if that doesn't fire.
+jq '.statusLine={"type":"command","command":"~/.claude/bin/statusline.sh"}
+    | .autoContinueAtUsageLimit=true' "$settings.bak" > "$settings"
 echo "Installed. Backup of previous settings: $settings.bak"

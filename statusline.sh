@@ -2,6 +2,7 @@
 # Status line + auto-resume for Claude Code in tmux (bash 5+, jq, tmux, GNU date, procps).
 # When this session is actually stopped by a usage limit (the transcript's last message is a
 # rate_limit error), type `resume` + Enter into its tmux pane 60s after the limit resets.
+# Backup to Claude Code's built-in auto-continue: if that is armed, it gets to go first.
 in=$(cat)
 # private per-user state dir (not world-writable /tmp): nobody else can plant markers or PIDs
 state="${XDG_RUNTIME_DIR:-$HOME/.cache}/claude-auto-resume"
@@ -42,13 +43,15 @@ export -f limit_error tm fg_group
 key=
 [[ -n $TMUX_PANE ]] && key="pane-${SOCK##*/}-${TMUX_PANE#%}"
 mark="$state/$key"
-# Is PID $1 a live waiter for this pane? Checked before every kill (guards against PID reuse).
-ours() { [[ $1 =~ ^[0-9]+$ ]] && tr '\0' '\n' < "/proc/$1/environ" 2>/dev/null | grep -qxF "MARK=$mark"; }
+# Start time of PID $1 (clock ticks since boot, set at fork). PID + start time name one process
+# for good, so a reused PID never matches. Checked before every kill.
+started() { local s; read -r s 2>/dev/null < "/proc/$1/stat" && s=${s##*) } && set -- $s && echo "${20}"; }
+ours() { [[ $1 =~ ^[0-9]+$ && -n $2 && $(started "$1") == "$2" ]]; }
 
 err= ets= etext=
 [[ -n $key ]] && IFS=$'\t' read -r err ets etext < <(limit_error "$transcript")
-read -r _ mpid merr 2>/dev/null < "$mark"
-ours "$mpid" || mpid=
+read -r _ mpid merr mstart 2>/dev/null < "$mark"
+ours "$mpid" "$mstart" || mpid=
 
 if [[ -n $err && ( $err != "$merr" || -z $mpid ) ]]; then
   # A new limit error: decide the fire time ONCE, from the data at the moment Claude stopped.
@@ -75,9 +78,17 @@ if [[ -n $err && ( $err != "$merr" || -z $mpid ) ]]; then
       fire=$((EPOCHSECONDS + 600))
     [[ -n $mpid ]] && kill "$mpid"   # waiter for an older limit error
     FIRE=$fire PANE=$TMUX_PANE SOCK=$SOCK FG=$(fg_group "$TMUX_PANE") T=$transcript ERR=$err \
-    MARK=$mark setsid bash -c '
+    MARK=$mark GRACE=${CAR_GRACE:-300} setsid bash -c '
       # poll the wall clock instead of one long sleep: stays exact across VM suspend/clock drift
       while (( EPOCHSECONDS < FIRE )); do sleep 1; done
+      # Claude Code'"'"'s own auto-continue (autoContinueAtUsageLimit) is the default; this is the
+      # backup. While its banner is on screen, give it up to GRACE more seconds to continue.
+      while (( EPOCHSECONDS < FIRE + GRACE )) &&
+            [[ $(limit_error "$T" | cut -f1) == "$ERR" ]] &&
+            tm capture-pane -p -t "$PANE" 2>/dev/null |
+              grep -qE "set to continue automatically|Continuing automatically|Continuing shortly"; do
+        sleep 1
+      done
       read -r _ owner _ 2>/dev/null < "$MARK"
       # Type only if this is still the scheduled job (not a duplicate from a racing refresh), the
       # same Claude process is in the foreground, and it is still stopped on the same error.
@@ -88,7 +99,7 @@ if [[ -n $err && ( $err != "$merr" || -z $mpid ) ]]; then
       fi
       [[ $owner == $$ ]] && rm -f "$MARK"
     ' >/dev/null 2>&1 </dev/null &
-    echo "$fire $! $err" > "$mark"
+    echo "$fire $! $err $(started $!)" > "$mark"
   fi
 elif [[ -z $err && -f $mark ]]; then
   # Not blocked any more (e.g. you continued manually): cancel the pending resume.

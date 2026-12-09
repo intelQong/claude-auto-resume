@@ -2,6 +2,8 @@
 
 Auto-resume a [Claude Code](https://claude.com/claude-code) session that was **stopped by its usage limit**, **60s after the limit resets**, using the exact reset epoch Claude Code already exposes to status line scripts. Sessions that still have usage left are never touched.
 
+**Built-in first, this script as backup.** `install.sh` also turns on Claude Code's own auto-continue (`autoContinueAtUsageLimit`, shown in `/config` as "Continue automatically at usage limit"). When the built-in is armed, the script gives it up to 5 minutes after reset + 60s and only types `resume` if the session is still stopped. When the built-in isn't available (it's gated per account), the script resumes at reset + 60s as usual.
+
 - ~100 lines of Bash · deps: `bash` 5+, `jq`, `tmux`, GNU `date`, `ps` (procps)
 - no API calls, no tokens, no daemon, no cron
 - per-pane, per-tmux-server: every Claude session in every tmux session is handled independently
@@ -16,7 +18,7 @@ Auto-resume a [Claude Code](https://claude.com/claude-code) session that was **s
 ```bash
 git clone git@github.com:intelQong/claude-auto-resume.git ~/claude-auto-resume
 cd ~/claude-auto-resume
-./install.sh   # symlinks statusline.sh → ~/.claude/bin/, sets statusLine in ~/.claude/settings.json
+./install.sh   # symlinks statusline.sh → ~/.claude/bin/; sets statusLine + autoContinueAtUsageLimit
 ./test.sh      # parser checks + e2e scenarios on throwaway tmux servers → ALL PASS
 ```
 
@@ -27,7 +29,7 @@ Run `claude` inside tmux. That's it.
 
 ```bash
 install -Dm755 statusline.sh ~/.claude/bin/statusline.sh
-jq '.statusLine={"type":"command","command":"~/.claude/bin/statusline.sh"}' \
+jq '.statusLine={"type":"command","command":"~/.claude/bin/statusline.sh"} | .autoContinueAtUsageLimit=true' \
   ~/.claude/settings.json > ~/.claude/settings.json.tmp && mv ~/.claude/settings.json.tmp ~/.claude/settings.json
 ```
 </details>
@@ -65,10 +67,12 @@ claude ──stdin JSON──▶ statusline.sh ──(stopped by limit?)──�
    2. The pane's foreground process group (`ps -o tpgid=` of `#{pane_pid}`) is the one recorded at scheduling time. A Claude you quit and restarted in the same pane is a different process.
    3. The transcript still ends in the *same* limit error.
 
+   **Defer to the built-in.** If the built-in's banner (`set to continue automatically`, `Continuing automatically`, `Continuing shortly`) is on screen at fire time, the waiter keeps checking the transcript each second for up to `CAR_GRACE` seconds (default 300). If the built-in continues in that time, the script types nothing.
+
    It sends `resume` and Enter as two `send-keys` calls 300 ms apart, so the TUI doesn't treat them as a paste.
 
-6. **Dedup, cancel, backoff.** Each pane has a marker file containing `<fire_epoch> <waiter_pid> <error_uuid>`. While that waiter is alive and the transcript still ends in that error, refreshes change nothing. A *new* limit error replaces the old waiter. If a refresh shows the session is no longer stopped (for example, you continued manually), the pending waiter is killed.
-   - **Safe kills:** a PID is only killed after `/proc/<pid>/environ` confirms it's this pane's waiter, so a reused PID is never touched.
+6. **Dedup, cancel, backoff.** Each pane has a marker file containing `<fire_epoch> <waiter_pid> <error_uuid> <waiter_start_time>`. While that waiter is alive and the transcript still ends in that error, refreshes change nothing. A *new* limit error replaces the old waiter. If a refresh shows the session is no longer stopped (for example, you continued manually), the pending waiter is killed.
+   - **Safe kills:** a PID is only killed if its start time in `/proc/<pid>/stat` matches the one recorded in the marker. PID + start time identify one process for good, so a reused PID is never touched.
    - **Backoff:** if a resume typed in the last 10 minutes was rejected again, the next one waits at least 10 minutes instead of retrying every minute.
 
 Full design notes and edge cases: [`docs/how-it-works.md`](docs/how-it-works.md).
@@ -78,7 +82,7 @@ Full design notes and edge cases: [`docs/how-it-works.md`](docs/how-it-works.md)
 | Path | Content |
 |---|---|
 | `${XDG_RUNTIME_DIR:-~/.cache}/claude-auto-resume/` | private state dir, mode `700` |
-| `…/pane-<server>-<N>` | `<fire_epoch> <waiter_pid> <error_uuid>` for pane `%N` on tmux server `<server>` (socket name); removed after firing or cancel |
+| `…/pane-<server>-<N>` | `<fire_epoch> <waiter_pid> <error_uuid> <waiter_start_time>` for pane `%N` on tmux server `<server>` (socket name); removed after firing or cancel |
 | `…/pane-<server>-<N>.fired` | touched when a resume is typed; drives the 10-minute backoff |
 
 The state dir is per-user on purpose: a world-writable `/tmp` would let other users plant markers or PIDs.
@@ -88,7 +92,7 @@ The state dir is per-user on purpose: a world-writable `/tmp` would let other us
 ```
 statusline.sh          status line renderer + scheduler + waiter
 install.sh             symlink + settings.json registration (writes settings.json.bak)
-test.sh                message-time parser checks + 13 e2e scenarios on throwaway tmux servers
+test.sh                message-time parser checks + 15 e2e scenarios on throwaway tmux servers
 docs/how-it-works.md   design, data flow, edge cases
 ```
 
@@ -99,7 +103,7 @@ docs/how-it-works.md   design, data flow, edge cases
 echo '{"rate_limits":{"five_hour":{"used_percentage":42,"resets_at":'$(( $(date +%s) + 3600 ))'}}}' | ./statusline.sh
 
 # pending jobs
-grep . "${XDG_RUNTIME_DIR:-$HOME/.cache}"/claude-auto-resume/pane-* 2>/dev/null   # pane-<server>-<N>: <fire_epoch> <pid> <error_uuid>
+grep . "${XDG_RUNTIME_DIR:-$HOME/.cache}"/claude-auto-resume/pane-* 2>/dev/null   # pane-<server>-<N>: <fire_epoch> <pid> <error_uuid> <start_time>
 
 # is a session stopped on the limit? (prints rate_limit if so)
 tail -n 200 ~/.claude/projects/<project>/<session>.jsonl | jq -Rrs '[split("\n")[] | fromjson? | select(.type=="user" or .type=="assistant")] | last | .error // "-"' 
@@ -119,7 +123,7 @@ To see the exact payload your Claude Code version sends, temporarily set `status
 - **Message-time fallback covers one format.** It understands `resets 4am (TZ)` / `resets 10:40pm (TZ)`, the form used by all 65 limit messages in the author's transcripts. Other forms, such as a dated weekly reset, fall back to the next upcoming `resets_at`.
 - **Unsent draft text.** If you left text in Claude's input box, `resume` is appended to it and sent with it.
 - **Vim mode.** If Claude Code's vim mode is on and the input is in NORMAL mode, the keystrokes are read as vim commands.
-- **Built-in alternative.** Claude Code 2.1.339 also offers `/rate-limit-options` → "Wait here, then continue automatically…", which you turn on per session. If both are active, the built-in continues at the reset, the transcript moves on, and the fire-time check types nothing.
+- **Built-in auto-continue is gated per account.** In Claude Code 2.1.339 the `/config` entry and the "Wait here, then continue automatically…" choice in `/rate-limit-options` only appear when Anthropic enables the feature. Setting `autoContinueAtUsageLimit` has no effect until then, so the script does the resuming. Deferral is keyed on the banner text above, which hasn't been seen on a real limit hit yet.
 - **Depends on a status line refresh.** Scheduling happens the next time Claude Code redraws the status line after the limit is hit.
 - **Tested against Claude Code 2.1.339.** Older builds without `rate_limits` degrade to a plain status line.
 

@@ -122,6 +122,16 @@ check "foreign PID in marker: not killed" 'kill -0 $victim'; kill $victim
 # 13. no rate-limit data (API-key session) → no bogus reset time in the status line
 check "no limits data: no reset time shown" '[[ $(TMUX= TMUX_PANE= "$here/statusline.sh" <<<"{}") == "5h 0% · 7d 0%" ]]'
 
+# 14/15. Claude Code's built-in auto-continue is armed (its banner is on screen). The script is
+#        only the backup: it waits up to CAR_GRACE seconds (10 here) after reset+60s.
+#        14: the built-in continues during the grace period → the script types nothing.
+#        15: the built-in never continues → the script types resume once the grace period ends.
+banner="$dir/claude -c 'echo Usage limit reached · set to continue automatically at 4am; while read x; do echo got:\$x; done'"
+read -r s14 p14 < <(new_pane car-a builtin-continues "$banner"); printf '%s\n' "$(limit_line e14)" > "$dir/t14"
+CAR_GRACE=10 status "$s14" "$p14" "$dir/t14" 100 $(( $(date +%s) - 52 )) >/dev/null
+read -r s15 p15 < <(new_pane car-a builtin-silent "$banner"); printf '%s\n' "$(limit_line e15)" > "$dir/t15"
+CAR_GRACE=10 status "$s15" "$p15" "$dir/t15" 100 $(( $(date +%s) - 52 )) >/dev/null
+
 sleep 12
 check "blocked: resume typed at reset+60s" 'typed "$s1" "$p1"'
 check "not blocked: nothing typed" '! typed "$s2" "$p2"'
@@ -132,5 +142,10 @@ check "reset refresh: resume typed at reset+60s" 'typed "$s7" "$p7"'
 check "after reset: resume typed" 'typed "$s8" "$p8"'
 check "restarted Claude: nothing typed" '! typed "$s9" "$p9"'
 check "racing refreshes: typed exactly once" '[[ $(typed_count "$s10" "$p10") == 1 ]]'
+check "built-in armed: backup holds off during grace" '! typed "$s14" "$p14" && ! typed "$s15" "$p15"'
+echo "$REPLY" >> "$dir/t14"   # the built-in continues the session
+sleep 8
+check "built-in continued: backup typed nothing" '! typed "$s14" "$p14"'
+check "built-in silent: backup typed resume after grace" '[[ $(typed_count "$s15" "$p15") == 1 ]]'
 
 (( fails == 0 )) && echo "ALL PASS" || { echo "$fails FAILED"; exit 1; }
