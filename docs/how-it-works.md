@@ -2,14 +2,20 @@
 
 ## Overview
 
+`statusline.sh` does two local-only things from the same status-line JSON:
+
+1. **Usage budget (display only).** Computes what is left of the 5h/7d caps and the even pace that lasts until each reset and appends it to the status line. No state, no network.
+2. **Auto-resume (tmux only).** When the transcript shows the session is actually stopped by a usage limit, schedules a `resume` keystroke after reset + 60s.
+
 ```
 Claude Code ──(JSON on stdin, every status line refresh)──▶ statusline.sh
+                                                              ├─▶ compute budget suffix (pure math) → print status line
                                                               │
       in tmux, and transcript's last message is a rate_limit error?
-                     │ no ──▶ cancel pending job for this pane (if any), print status line
+                     │ no ──▶ cancel pending job for this pane (if any)
                      │ yes
                      ▼
-      live job already scheduled for this same error (uuid)? ── yes ──▶ print status line
+      live job already scheduled for this same error (uuid)? ── yes ──▶ keep it
                      │ no
                      ▼
       target = latest resets_at among full windows
@@ -45,7 +51,29 @@ Claude Code runs the configured [status line](https://docs.claude.com/en/docs/cl
 
 `resets_at` is a Unix epoch in seconds. Claude Code takes it from the API's rate-limit response headers, which makes it the authoritative reset time. The limit message's own text is only a fallback (section 3).
 
-No API requests are made and no credentials are read. The script only uses data that Claude Code already gives to every status line.
+No API requests are made and no credentials are read. The script only uses data that Claude Code already gives to every status line. The one exception is opt-in: if `~/.config/claude-auto-resume/sync.curl` exists, usage is posted to *your own* endpoint (README, [Live dashboard](../README.md#live-dashboard-optional)).
+
+## 1b. Usage budget calculation (display only)
+
+Computed on every render from the JSON fields above. It writes no state and affects nothing else. Per window (5h, 7d), with `t = EPOCHSECONDS`:
+
+```
+U    = used_percentage, clamped to 0..100
+R    = resets_at
+left = 100 - U                    # % of that cap remaining
+     = 100 if 0 < R <= t          # reset already passed: the window is fresh (old % may still be sent)
+T    = R - t                      # seconds until reset
+P    = 3600 (5h cap) | 18000 (7d cap)
+pace = left × min(P, T) / T       # only when T > 0
+```
+
+Status line form: `left 5h <left>% @<pace>%/h 7d <left>% @<pace>%/5h`.
+
+**Why this formula.** `left / T` is the constant rate that spends exactly what is left at the moment of reset; `pace` is that rate times `P`, i.e. how much to spend in the next hour (5h cap) or next 5 hours (7d cap). If the reset is sooner than `P`, `min(P, T)` caps it at `left`. It is exact and continuous: no window counting or rounding up, so it never jumps when a 5h boundary passes. (Real 5h windows start at your first message after a reset, so they are not back-to-back blocks; counting them would only be an approximation.)
+
+**Units are intentionally separate.** 5h numbers are % of the 5-hour cap; 7d numbers are % of the 7-day cap. Claude Code does not expose absolute cap sizes, so they are never mixed.
+
+**Edge cases.** Percentages outside 0..100 are clamped. A missing reset (`R = 0`) shows `left` without a pace (no divide-by-zero, no guess). No rate-limit data at all → no budget segment. Numbers are rounded to one decimal, `.0` dropped.
 
 ## 2. Only when Claude was actually stopped
 

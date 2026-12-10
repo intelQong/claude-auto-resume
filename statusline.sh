@@ -7,9 +7,11 @@ in=$(cat)
 # private per-user state dir (not world-writable /tmp): nobody else can plant markers or PIDs
 state="${XDG_RUNTIME_DIR:-$HOME/.cache}/claude-auto-resume"
 mkdir -p -m 700 "$state"
-IFS=$'\t' read -r p5 r5 p7 r7 transcript < <(jq -r '[.rate_limits.five_hour.used_percentage // 0,
+# \x1f, not tab: tab is IFS whitespace, so an empty field would shift the ones after it
+IFS=$'\x1f' read -r p5 r5 p7 r7 transcript sid cwd < <(jq -r '[.rate_limits.five_hour.used_percentage // 0,
   .rate_limits.five_hour.resets_at // 0, .rate_limits.seven_day.used_percentage // 0,
-  .rate_limits.seven_day.resets_at // 0, .transcript_path // ""] | @tsv' <<<"$in")
+  .rate_limits.seven_day.resets_at // 0, .transcript_path // "", .session_id // "",
+  .workspace.current_dir // .cwd // ""] | map(tostring | gsub("[\u001f\n]"; " ")) | join("\u001f")' <<<"$in")
 
 # If the transcript's last user/assistant message is a usage-limit error (Claude stopped on the
 # limit and nobody has continued since), print "<id>\t<timestamp>\t<text>". Skips half-written lines.
@@ -107,7 +109,51 @@ elif [[ -z $err && -f $mark ]]; then
   rm -f "$mark"
 fi
 
+# Usage budget (local math only): what is left of each cap and the even pace that spends exactly
+# that by its reset. 5h-% and 7d-% are different caps (absolute sizes aren't exposed): never mixed.
+budget_suffix() {
+  awk -v p5="$p5" -v r5="$r5" -v p7="$p7" -v r7="$r7" -v now="$EPOCHSECONDS" '
+  function clamp(x) { return x < 0 ? 0 : x > 100 ? 100 : x }
+  function num(x, s) { s = sprintf("%.1f", x); sub(/\.0$/, "", s); return s }
+  # left = 100 - used, but a window whose reset has passed is fresh (Claude Code may still send the
+  # old used %). pace = left spread evenly over the time to reset, per `per` seconds, capped at
+  # left (no more than what remains can be spent before the reset).
+  function side(name, p, r, per, unit,    left, t, o) {
+    if (r <= 0 && p <= 0) return ""
+    left = (r > 0 && r <= now) ? 100 : 100 - clamp(p)
+    o = " " name " " num(left) "%"
+    t = r - now
+    if (t > 0) o = o " @" num(left * (per < t ? per : t) / t) "%/" unit
+    return o
+  }
+  BEGIN {
+    p5 += 0; r5 += 0; p7 += 0; r7 += 0; now += 0
+    out = side("5h", p5, r5, 3600, "h") side("7d", p7, r7, 18000, "5h")
+    if (out != "") print " · left" out
+  }'
+}
+
+# Optional: post usage to your own dashboard (README, "Live dashboard"). Off unless sync.curl
+# exists: a curl config file holding the endpoint `url` and auth `header` lines, so no secret is
+# ever in argv. Sends when something changed, else every 60s; never blocks the status line.
+sync=${CAR_SYNC:-$HOME/.config/claude-auto-resume/sync.curl}
+if [[ -r $sync ]]; then
+  resume=0; [[ -n $key && -f $mark ]] && resume=$(cut -d' ' -f1 "$mark")
+  body=$(jq -cn --arg host "${HOSTNAME:-$(hostname)}" --arg session "${sid:0:8}" --arg project "${cwd##*/}" \
+    --arg p5 "$p5" --arg r5 "$r5" --arg p7 "$p7" --arg r7 "$r7" --arg blocked "$err" --arg resume "$resume" \
+    '{host:$host, session:$session, project:$project, p5:($p5|tonumber? // 0), r5:($r5|tonumber? // 0),
+      p7:($p7|tonumber? // 0), r7:($r7|tonumber? // 0), blocked:($blocked != ""), resume:($resume|tonumber? // 0)}')
+  last="$state/sync-${sid//[^A-Za-z0-9-]/}"
+  lt=0 lb=; { read -r lt; read -r lb; } 2>/dev/null < "$last"
+  if [[ $body != "$lb" ]] || (( EPOCHSECONDS - ${lt:-0} >= 60 )); then
+    printf '%s\n%s\n' "$EPOCHSECONDS" "$body" > "$last"
+    curl -sS -m 5 -K "$sync" -H 'Content-Type: application/json' --data-binary "$body" >/dev/null 2>&1 </dev/null &
+    find "$state" -maxdepth 1 -name 'sync-*' -mmin +1440 -delete 2>/dev/null
+  fi
+fi
+
 fmt() { date -d "@$1" +%H:%M; }
 line="5h ${p5}%"; (( r5 )) && line+=" ↻$(fmt "$r5")"; line+=" · 7d ${p7}%"
+line+="$(budget_suffix)"
 [[ -n $key && -f $mark ]] && line+=" · auto-resume $(fmt "$(cut -d' ' -f1 "$mark")")"
 echo "$line"

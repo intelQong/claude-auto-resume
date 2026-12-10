@@ -1,17 +1,24 @@
-# claude-auto-resume
+# Claude Utilities
 
-Auto-resume a [Claude Code](https://claude.com/claude-code) session that was **stopped by its usage limit**, **60s after the limit resets**, using the exact reset epoch Claude Code already exposes to status line scripts. Sessions that still have usage left are never touched.
+Small, privacy-first utilities for [Claude Code](https://claude.com/claude-code), built on the status-line JSON Claude Code already exposes. No API calls, no tokens, no daemon, no cron. Optional: a live dashboard on your own Cloudflare Pages.
 
-**Built-in first, this script as backup.** `install.sh` also turns on Claude Code's own auto-continue (`autoContinueAtUsageLimit`, shown in `/config` as "Continue automatically at usage limit"). When the built-in is armed, the script gives it up to 5 minutes after reset + 60s and only types `resume` if the session is still stopped. When the built-in isn't available (it's gated per account), the script resumes at reset + 60s as usual.
+## What's included
 
-- ~100 lines of Bash · deps: `bash` 5+, `jq`, `tmux`, GNU `date`, `ps` (procps)
-- no API calls, no tokens, no daemon, no cron
+- **Auto-resume** — resumes a session that was stopped by a usage limit, 60s after the limit resets.
+- **Live dashboard (optional)** — your usage, pace and sessions on your own Cloudflare Pages site, updated within seconds. Self-hosted, opt-in; see [Live dashboard](#live-dashboard-optional).
+- **Usage budget** — shows how much of each cap is left and the even pace that lasts until its reset, so one session doesn't burn through the weekly limit.
+
+```
+5h 41% ↻04:00 · 7d 18% · left 5h 59% @29.5%/h 7d 82% @3.4%/5h                    # normal
+5h 100% ↻04:00 · 7d 10% · left 5h 0% @0%/h 7d 90% @3.8%/5h · auto-resume 04:01   # blocked
+```
+
+- one Bash script · deps: `bash` 5+, `jq`, `tmux`, GNU `date`, `ps` (procps)
 - per-pane, per-tmux-server: every Claude session in every tmux session is handled independently
 
-```
-5h 41% ↻04:00 · 7d 18%                          # normal
-5h 100% ↻04:00 · 7d 18% · auto-resume 04:01     # blocked → "resume⏎" typed at 04:01
-```
+### Auto-resume
+
+**Built-in first, this script as backup.** `install.sh` also turns on Claude Code's own auto-continue (`autoContinueAtUsageLimit`, shown in `/config` as "Continue automatically at usage limit"). When the built-in is armed, the script gives it up to 5 minutes after reset + 60s and only types `resume` if the session is still stopped. When the built-in isn't available (it's gated per account), the script resumes at reset + 60s as usual.
 
 ## Quick start
 
@@ -35,6 +42,23 @@ jq '.statusLine={"type":"command","command":"~/.claude/bin/statusline.sh"} | .au
 </details>
 
 ## How it works
+
+### Usage budget (automatic, local)
+
+The status line computes a budget from the same rate-limit fields (no extra calls/data). For each window (5h and 7d), with `U` = used %, `R` = `resets_at`, `t` = now:
+
+```
+left = 100 - clamp(U, 0, 100)        (100 if R has already passed: the window is fresh)
+T    = R - t                          (seconds until reset)
+pace = left × min(P, T) / T           (P = 1h for the 5h cap, 5h for the 7d cap; only when T > 0)
+```
+
+Displayed as `left 5h <left>% @<pace>%/h 7d <left>% @<pace>%/5h`.
+
+- **`pace` is the even spend that uses exactly what's left by the reset**: stay at or under `@x%/h` and the 5h cap won't run out; average `@y%/5h` of the weekly cap per 5 hours and the week lasts. When the reset is closer than `P`, pace is capped at `left` (you can't spend more than remains).
+- **Two units, never mixed:** 5h numbers are % of the 5-hour cap, 7d numbers % of the 7-day cap. Absolute cap sizes aren't exposed, so no combined "safe %" is claimed.
+
+### Auto-resume
 
 ```
 claude ──stdin JSON──▶ statusline.sh ──(stopped by limit?)──▶ setsid waiter ──(resets_at+60s, still stopped?)──▶ tmux send-keys "resume" Enter
@@ -77,6 +101,37 @@ claude ──stdin JSON──▶ statusline.sh ──(stopped by limit?)──�
 
 Full design notes and edge cases: [`docs/how-it-works.md`](docs/how-it-works.md).
 
+## Live dashboard (optional)
+
+`statusline.sh` can post each usage sample to an endpoint you host, so you can watch your limits from any device. It is off unless `~/.config/claude-auto-resume/sync.curl` exists. This repo ships only the sender; the dashboard is yours.
+
+**What is sent** (JSON `POST`, when a value changes, else every 60s as a heartbeat; in the background, 5s timeout, never blocking the status line):
+
+```json
+{"host":"devbox","session":"a1b2c3d4","project":"my-app","p5":41,"r5":1796767200,"p7":18,"r7":1797200000,"blocked":false,"resume":0}
+```
+
+`session` is the first 8 characters of the session id, `project` the working folder's name, `p5`/`p7` used %, `r5`/`r7` reset times (Unix seconds), `blocked`/`resume` the auto-resume state. Nothing from your conversations.
+
+**`sync.curl`** is a [curl config file](https://everything.curl.dev/cmdline/configfile.html): the endpoint and its auth headers. Secrets stay in that file (keep it `chmod 600`), never on the command line, and nothing in it is executed:
+
+```
+url = "https://<your-project>.pages.dev/api/usage"
+header = "CF-Access-Client-Id: <service token id>"
+header = "CF-Access-Client-Secret: <service token secret>"
+```
+
+**Recommended host: Cloudflare Pages + D1 + Zero Trust (all free tier).**
+
+1. Make a Pages project with one Pages Function at `functions/api/usage.js` and a D1 database bound as `DB`. The function stores `POST`ed samples, and answers `GET ?after=<id>` with newer samples so the page can poll every few seconds. Add a static `index.html` that renders them.
+2. Put the whole site behind **Cloudflare Access** (Zero Trust → Access → Applications → Self-hosted). Cover both `<project>.pages.dev` and `*.<project>.pages.dev`, or per-deployment URLs bypass it. Add two policies:
+   - *Allow*: your email, for you in the browser.
+   - *Service Auth*: a service token, for `statusline.sh`. Its id and secret go in `sync.curl` as above.
+3. In the function, verify the `Cf-Access-Jwt-Assertion` header against your team's certs (`https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`) and the application's AUD tag. A gap in the Access setup then fails closed instead of exposing data.
+4. Keep account-specific values (database id, team name, AUD) in the Pages project settings or your own untracked config, not in a public repo.
+
+Any other endpoint works too: anything that accepts the JSON above with the headers in `sync.curl`.
+
 ## State
 
 | Path | Content |
@@ -84,6 +139,7 @@ Full design notes and edge cases: [`docs/how-it-works.md`](docs/how-it-works.md)
 | `${XDG_RUNTIME_DIR:-~/.cache}/claude-auto-resume/` | private state dir, mode `700` |
 | `…/pane-<server>-<N>` | `<fire_epoch> <waiter_pid> <error_uuid> <waiter_start_time>` for pane `%N` on tmux server `<server>` (socket name); removed after firing or cancel |
 | `…/pane-<server>-<N>.fired` | touched when a resume is typed; drives the 10-minute backoff |
+| `…/sync-<session>` | last time + body posted to your dashboard (only with `sync.curl`); pruned after a day |
 
 The state dir is per-user on purpose: a world-writable `/tmp` would let other users plant markers or PIDs.
 

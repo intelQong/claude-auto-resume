@@ -8,6 +8,7 @@ dir=$(mktemp -d)
 trap 'tmux -L car-a kill-server 2>/dev/null; tmux -L car-b kill-server 2>/dev/null
       rm -rf "$dir" "$state"/pane-car-*' EXIT
 cp /bin/bash "$dir/claude"   # fake Claude: pane_current_command reads "claude"
+export CAR_SYNC=$dir/no-sync.curl   # never post to a real dashboard from tests
 fails=0
 now=$(date +%s)
 iso() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%S.000Z; }
@@ -48,6 +49,47 @@ check "'resets 10:40pm' after 20:02 → 22:40 same day" \
 check "'resets 1:40am' after 23:00 → next day" \
   '[[ $(reset_from_text "resets 1:40am (Asia/Dhaka)" 2026-12-08T17:00:00Z) == $(TZ=Asia/Dhaka date -d "2026-12-09 01:40" +%s) ]]'
 check "unparseable message → no time" '! reset_from_text "You have hit your limit" 2026-12-08T17:00:00Z'
+
+echo "-- usage budget math (pure, no tmux)"
+# status_budget <json> → status line output (outside tmux: nothing scheduled). Uses the real clock,
+# so the inputs below are chosen to round the same with a second or two of drift.
+status_budget() { TMUX= TMUX_PANE= "$here/statusline.sh" <<<"$1"; }
+# helper to build json
+j() { jq -cn --argjson p5 "$1" --argjson r5 "$2" --argjson p7 "$3" --argjson r7 "$4" \
+  '{rate_limits:{five_hour:{used_percentage:$p5,resets_at:$r5},seven_day:{used_percentage:$p7,resets_at:$r7}}}'; }
+
+# expected values: left = 100 - used; pace = left * min(per, T) / T  (per = 1h for 5h, 5h for 7d)
+out=$(status_budget "$(j 41 $((now+7200)) 18 $((now+432000)))")
+check "budget normal: 59% over 2h, 82% over 5d" '[[ "$out" == *" · left 5h 59% @29.5%/h 7d 82% @3.4%/5h" ]]'
+out=$(status_budget "$(j 80 $((now+3600)) 95 $((now+86400)))")
+check "budget weekly-tight: 5% over 24h → 1.04%/5h" '[[ "$out" == *" 5h 20% @20%/h 7d 5% @1%/5h" ]]'
+out=$(status_budget "$(j 100 $((now+3600)) 10 $((now+432000)))")
+check "budget 5h exhausted, 7d still paced" '[[ "$out" == *" 5h 0% @0%/h 7d 90% @3.8%/5h" ]]'
+out=$(status_budget "$(j 50 $((now+1800)) 0 $((now+1800)))")
+check "budget reset sooner than the per-period: pace capped at what is left" '[[ "$out" == *" 5h 50% @50%/h 7d 100% @100%/5h" ]]'
+out=$(status_budget "$(j 41 $((now+7200)) 18 0)")
+check "budget missing 7d reset: remaining only" '[[ "$out" == *" 5h 59% @29.5%/h 7d 82%" ]]'
+out=$(status_budget "$(j 41 0 18 $((now+432000)))")
+check "budget missing 5h reset: remaining only" '[[ "$out" == *" · left 5h 59% 7d 82% @3.4%/5h" ]]'
+out=$(status_budget "$(j 50 $((now-10)) 50 $((now-10)))")
+check "budget past resets: windows are fresh, no rate" '[[ "$out" == *" · left 5h 100% 7d 100%" ]]'
+out=$(status_budget "$(j 150 $((now+3600)) -5 $((now+36000)))")
+check "budget clamps percentages" '[[ "$out" == *" 5h 0% @0%/h 7d 100% @50%/5h" ]]'
+out=$(status_budget '{}')
+check "budget no rate-limit data: no suffix" '[[ "$out" != *"left"* ]]'
+
+echo "-- dashboard sync (fake curl records each post)"
+mkdir -p "$dir/bin"; printf '#!/bin/bash\ncat >/dev/null; echo "$*" >> %q\n' "$dir/posts" > "$dir/bin/curl"; chmod +x "$dir/bin/curl"
+printf 'url = "https://example.invalid/api/usage"\nheader = "CF-Access-Client-Secret: t0ken"\n' > "$dir/sync.curl"
+sj() { jq -cn --argjson p "$1" '{session_id:"synctest-1",rate_limits:{five_hour:{used_percentage:$p,resets_at:0}}}'; }
+spost() { PATH="$dir/bin:$PATH" CAR_SYNC="$dir/sync.curl" TMUX= TMUX_PANE= "$here/statusline.sh" <<<"$(sj "$1")" >/dev/null; sleep 0.3; }
+rm -f "$state/sync-synctest-1"; spost 10; spost 10; spost 10
+check "sync: identical refreshes post once" '[[ $(wc -l < "$dir/posts") == 1 ]]'
+spost 11
+check "sync: a change posts again" '[[ $(wc -l < "$dir/posts") == 2 ]]'
+check "sync: secret not in curl argv" '! grep -q t0ken "$dir/posts"'
+check "sync: body carries the session and usage" 'grep -q "\"session\":\"synctest\".*\"p5\":11" "$dir/posts"'
+rm -f "$state/sync-synctest-1"
 
 echo "-- end to end"
 # 1. blocked by the limit → resume typed; a repeat refresh must not schedule a second job

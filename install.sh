@@ -1,5 +1,5 @@
 #!/bin/bash
-# Link statusline.sh into ~/.claude/bin and register it as Claude Code's status line.
+# Install Claude Utilities (statusline.sh): status line + usage budget + auto-resume.
 set -euo pipefail
 command -v jq >/dev/null || { echo "jq is required (sudo apt install jq)"; exit 1; }
 command -v tmux >/dev/null || echo "warning: tmux not found; auto-resume only works inside tmux"
@@ -20,4 +20,4 @@ cp "$settings" "$settings.bak"
 # "Continue automatically at usage limit"). statusline.sh is the backup if that doesn't fire.
 jq '.statusLine={"type":"command","command":"~/.claude/bin/statusline.sh"}
     | .autoContinueAtUsageLimit=true' "$settings.bak" > "$settings"
-echo "Installed. Backup of previous settings: $settings.bak"
+echo "Installed Claude Utilities (status line + usage budget + auto-resume). Backup of previous settings: $settings.bak"
